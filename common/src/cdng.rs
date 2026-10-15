@@ -25,6 +25,15 @@ const OPCODE_LIST3_TAG: u16 = 0xC74E;
 /// different layout.
 const MAKER_NOTE_MAGIC: &[u8; 4] = b"FSG2";
 const BLOCK_VERSION: u8 = 1;
+/// A block in its own MakerNote tag: no CRC (see `parse_tag_block`).
+const BLOCK_VERSION_2: u8 = 2;
+/// The SIGMA MakerNote tag the fp's Gyro2 adds at record start to hold its
+/// block: UNDEFINED, sized for the take. SIGMA's own tags end at 0x0200.
+const GYRO2_MAKER_NOTE_TAG: u16 = 0x4653;
+/// What a SIGMA MakerNote starts with; its IFD follows at +10, with offsets
+/// from the start of the file.
+const SIGMA_MAKER_NOTE_ID: &[u8; 8] = b"SIGMA\0\0\0";
+const SIGMA_MAKER_NOTE_IFD_AT: u64 = 10;
 const BLOCK_KIND_PROTOBUF: u8 = 1;
 const BLOCK_KIND_GYRO2: u8 = 2;
 const MAX_VALUE_BYTES: usize = 64 * 1024;
@@ -435,9 +444,11 @@ fn read_frame_payload(path: &Path) -> Result<Vec<u8>, String> {
 
 /// Read the telemetry carried by one DNG frame, and the frame's own metadata.
 ///
-/// The primary carrier is a framed block in the unused zero tail of the
-/// MakerNote (see `parse_makernote_block`). The older prototype carrier, IFD0
-/// tag 65000, is still accepted and takes precedence when present.
+/// The carrier the fp writes since 2026-10-15 is a block in its own MakerNote
+/// tag (see `parse_tag_block`); before that, a framed block in the unused zero
+/// tail of the MakerNote (see `parse_makernote_block`), still read when the
+/// tag is absent. The older prototype carrier, IFD0 tag 65000, is still
+/// accepted and takes precedence when present.
 fn read_frame(path: &Path) -> Result<(FramePayload, fsg2::DngInfo), String> {
     let mut tiff = TiffReader::open(path)?;
     let root_offset = tiff.root_ifd_offset()?;
@@ -460,6 +471,14 @@ fn read_frame(path: &Path) -> Result<(FramePayload, fsg2::DngInfo), String> {
     }
     let maker_note = find_unique(&exif, MAKER_NOTE_TAG, "MakerNote")?
         .ok_or_else(|| "no telemetry: Exif IFD has no MakerNote".to_owned())?;
+    if let Some(tag) = gyro2_tag(&mut tiff, maker_note)? {
+        let value = tiff.byte_data(&tag, MAX_PROTO_BYTES, "Gyro2 MakerNote tag")?;
+        // The camera starts the block on the first word boundary of the file.
+        let pad = (tiff.order.u32(&tag.value) as usize).wrapping_neg() % 4;
+        let (kind, payload) = parse_tag_block(value.get(pad..).unwrap_or_default())?;
+        let payload = payload.to_vec();
+        return Ok((if kind == BLOCK_KIND_GYRO2 { FramePayload::Gyro2(payload) } else { FramePayload::Protobuf(payload) }, dng));
+    }
     let maker_note = tiff.byte_data(maker_note, MAX_MAKER_NOTE_BYTES, "MakerNote")?;
     let (kind, payload) = parse_makernote_block(&maker_note)?;
     let payload = payload.to_vec();
@@ -497,6 +516,49 @@ fn read_dng_info(tiff: &mut TiffReader, root: &[IfdEntry], exif: &[IfdEntry]) ->
             .and_then(|entry| tiff.raw(entry).ok())
             .and_then(|list| crate::lensfit::warp_rectilinear(&list)),
     }
+}
+
+/// Gyro2's own entry in a SIGMA MakerNote, if the MakerNote is SIGMA's and has one.
+fn gyro2_tag(tiff: &mut TiffReader, maker_note: &IfdEntry) -> Result<Option<IfdEntry>, String> {
+    if maker_note.count < 16 || (maker_note.kind != 7 && maker_note.kind != 1) {
+        return Ok(None);
+    }
+    let start = u64::from(tiff.order.u32(&maker_note.value));
+    let mut id = [0_u8; 8];
+    if read_exact_at(&mut tiff.file, tiff.file_len, start, &mut id).is_err() || &id != SIGMA_MAKER_NOTE_ID {
+        return Ok(None);
+    }
+    // A MakerNote this reader cannot walk is left to the tail search, which
+    // never needed its IFD.
+    let Ok(entries) = tiff.read_ifd(start + SIGMA_MAKER_NOTE_IFD_AT) else { return Ok(None) };
+    Ok(find_unique(&entries, GYRO2_MAKER_NOTE_TAG, "Gyro2 MakerNote tag")?
+        .map(|entry| IfdEntry { tag: entry.tag, kind: entry.kind, count: entry.count, value: entry.value }))
+}
+
+/// The block at the start of Gyro2's own MakerNote tag: the layout of
+/// `parse_makernote_block`'s, version 2, and no CRC after it. Bytes 6..8,
+/// reserved in version 1, hold the writing sup's build (its loader version),
+/// for diagnostics only: the block and payload versions decide the layout. The tag is the
+/// block's alone, so there is nothing to tell it from; the camera writes the
+/// magic last and clears it when it has no block for the frame. The tag is
+/// sized for the take; the bytes after the payload are left from earlier frames.
+fn parse_tag_block(value: &[u8]) -> Result<(u8, &[u8]), String> {
+    let header = value.get(..BLOCK_HEADER_BYTES).ok_or("Gyro2 MakerNote tag is too short for a block")?;
+    if &header[..4] != MAKER_NOTE_MAGIC {
+        return Err("no telemetry block in the Gyro2 MakerNote tag (the camera had none for this frame)".to_owned());
+    }
+    if header[4] != BLOCK_VERSION_2 {
+        return Err(format!("unsupported block version {} in the Gyro2 MakerNote tag", header[4]));
+    }
+    let kind = header[5];
+    if kind != BLOCK_KIND_GYRO2 {
+        return Err(format!("unsupported block payload kind {kind}"));
+    }
+    let length = u32::from_le_bytes(header[8..12].try_into().expect("four bytes")) as usize;
+    let payload = value.get(BLOCK_HEADER_BYTES..BLOCK_HEADER_BYTES.saturating_add(length))
+        .filter(|_| length > 0)
+        .ok_or("block payload length is invalid or exceeds the Gyro2 MakerNote tag")?;
+    Ok((kind, payload))
 }
 
 /// Find the telemetry block inside a MakerNote and return its payload.
@@ -1067,10 +1129,43 @@ mod tests {
 
     /// An fp-like CinemaDNG frame: FHD, 29.97 fps, 1/60 s, with `block` in the MakerNote tail.
     fn write_fp_like_frame(path: &Path, block: Vec<u8>) {
+        write_fp_like_frame_with(path, maker_note_with(&[block]), false);
+    }
+
+    fn block_v2(payload: &[u8]) -> Vec<u8> {
+        let mut out = MAKER_NOTE_MAGIC.to_vec();
+        out.extend_from_slice(&[BLOCK_VERSION_2, BLOCK_KIND_GYRO2, 5, 0]);      // written by build 5
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A SIGMA MakerNote whose IFD holds a tag 0x0200 and Gyro2's tag of
+    /// `cap` bytes with `value` at its start; the rest of the tag is what
+    /// earlier frames left. Offsets count from the MakerNote until
+    /// `write_fp_like_frame_with` moves them to the file's.
+    fn sigma_maker_note(value: &[u8], cap: usize) -> Vec<u8> {
+        let mut out = SIGMA_MAKER_NOTE_ID.to_vec();
+        out.extend_from_slice(&[1, 4]);
+        out.extend_from_slice(&2_u16.to_le_bytes());
+        for (tag, count, field) in [(0x0200_u16, 4_u32, *b"side"), (GYRO2_MAKER_NOTE_TAG, cap as u32, 40_u32.to_le_bytes())] {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&7_u16.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&field);
+        }
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(out.len(), 40);
+        let mut tag = value.to_vec();
+        tag.resize(cap, 0x5A);
+        out.extend_from_slice(&tag);
+        out
+    }
+
+    fn write_fp_like_frame_with(path: &Path, note: Vec<u8>, sigma_offsets: bool) {
         let (make_n, make) = ascii("SIGMA");
         let (model_n, model) = ascii("SIGMA fp");
         let (lens_n, lens) = ascii("28mm F1.4 DG HSM | Art 019");
-        let note = maker_note_with(&[block]);
         let bytes = tiff_le(
             vec![
                 (0x010F, 2, make_n, make),
@@ -1084,14 +1179,36 @@ mod tests {
                 (0x920A, 5, 1, rational(28, 1)),
                 (0x9206, 5, 1, rational(403, 1000)),
                 (0xA434, 2, lens_n, lens),
-                (MAKER_NOTE_TAG, 7, note.len() as u32, note),
+                (MAKER_NOTE_TAG, 7, note.len() as u32, note.clone()),
             ],
         );
+        let mut bytes = bytes;
+        if sigma_offsets {
+            let start = find_bytes(&bytes, &note).unwrap();
+            let n = u16::from_le_bytes([bytes[start + 10], bytes[start + 11]]) as usize;
+            for k in 0..n {
+                let entry = start + 12 + 12 * k;
+                let count = u32::from_le_bytes(bytes[entry + 4..entry + 8].try_into().unwrap());
+                if count > 4 {
+                    let at = u32::from_le_bytes(bytes[entry + 8..entry + 12].try_into().unwrap()) + start as u32;
+                    bytes[entry + 8..entry + 12].copy_from_slice(&at.to_le_bytes());
+                    // Gyro2's block starts on the file's next word boundary, as the camera puts it.
+                    let tag = u16::from_le_bytes([bytes[entry], bytes[entry + 1]]);
+                    let (at, count) = (at as usize, count as usize);
+                    let pad = at.wrapping_neg() % 4;
+                    if tag == GYRO2_MAKER_NOTE_TAG && pad != 0 {
+                        bytes[at..at + count].rotate_right(pad);
+                        bytes[at..at + pad].fill(0);
+                    }
+                }
+            }
+        }
         fs::write(path, bytes).unwrap();
     }
 
     fn gyro2_record(base_idx: u32, frame_seq: u32, n: usize) -> fsg2::Record {
         fsg2::Record {
+            fmt_version: fsg2::FMT_VERSION,
             orientation: 0,
             flags: if frame_seq == 0 { fsg2::FLAG_FIRST_FRAME } else { 0 },
             clip_id: 0xC0FFEE,
@@ -1102,6 +1219,8 @@ mod tests {
             readout_ns: 10_556_000,
             mode_id: 106,
             crop: [0, 0, 6000, 3376],
+            sensor_mode: None,
+            calib_focal_tenths_mm: None,
             frame_mark: 4,
             base_idx,
             // A slow pan: about 5 deg/s on the first axis, with some wobble.
@@ -1163,6 +1282,103 @@ mod tests {
         drop(file_metadata);
         drop(gyro);
         check_lens_reaches_core(&manager, frames as usize);
+    }
+
+    fn gyro2_record_v2(base_idx: u32, frame_seq: u32, n: usize) -> fsg2::Record {
+        let mode = fsg2::SensorMode { hmax: 380, read_w: 3000, lines: 2000, bin_h: 2, bin_v: 2 };
+        fsg2::Record {
+            fmt_version: fsg2::FMT_VERSION_2,
+            readout_ns: mode.readout_ns(),
+            crop: mode.crop(),
+            sensor_mode: Some(mode),
+            calib_focal_tenths_mm: Some(280),
+            ..gyro2_record(base_idx, frame_seq, n)
+        }
+    }
+
+    #[test]
+    fn version_2_in_its_own_tag_runs_through_core() {
+        let dir = TestDir::new();
+        // The first block carries the oldest 120 of 250 + 83 samples; the
+        // next ones catch up 120 at a time.
+        let frames = 5_u32;
+        let marks: Vec<u32> = (0..frames).map(|k| 333 + 83 * k).collect();
+        let mut at = 0;
+        for seq in 0..frames {
+            let end = marks[seq as usize].min(at + 120);
+            let mut record = gyro2_record_v2(at, seq, (end - at) as usize);
+            record.frame_mark = (marks[seq as usize] - at) as u16;
+            // Each Vd (35 samples before its hook) goes in the block that spans it.
+            record.events.retain(|event| event.kind != fsg2::EVENT_VD);
+            for vd in marks.iter().map(|mark| mark - 35).filter(|vd| (at..end).contains(vd)) {
+                record.events.push(fsg2::Event { pos: (vd - at) as u16, kind: fsg2::EVENT_VD, value: vec![0; 4] });
+            }
+            let encoded = block_v2(&fsg2::encode(&record));
+            write_fp_like_frame_with(&dir.frame(seq + 1), sigma_maker_note(&encoded, 12 + 48 + 6 * 120 + 288), true);
+            at = end;
+        }
+        let sequence = read_embedded_protobuf_sequence(&dir.frame(1)).unwrap();
+        assert_eq!(sequence.frame_count, frames as usize);
+        let metadata = gyroflow_core::telemetry_parser::util::VideoMetadata {
+            width: sequence.width,
+            height: sequence.height,
+            fps: sequence.fps,
+            duration_s: sequence.frame_count as f64 / sequence.fps,
+            rotation: sequence.rotation,
+        };
+        let virtual_url = gyroflow_core::filesystem::path_to_url(&dir.0.join("t.jsonl").to_string_lossy());
+        let mut stream = std::io::Cursor::new(sequence.jsonl.as_slice());
+        let manager = gyroflow_core::StabilizationManager::default();
+        manager.load_video_file(&mut stream, sequence.jsonl.len(), &virtual_url, Some(metadata), true).unwrap();
+        let gyro = manager.gyro.read();
+        let file_metadata = gyro.file_metadata.read();
+        assert_eq!(file_metadata.raw_imu.len(), at as usize);
+        let readout_ms = file_metadata.frame_readout_time.unwrap();
+        assert!((readout_ms - 10.556).abs() < 1e-3, "{readout_ms}");
+        drop(file_metadata);
+        drop(gyro);
+        // No lens table: the frames have no WarpRectilinear either, so no fit.
+        let first = fs::read(dir.frame(1)).unwrap();
+        assert!(find_bytes(&first, b"FSG2").is_some());
+    }
+
+    #[test]
+    fn the_gyro2_tag_is_read_before_any_tail_block() {
+        let dir = TestDir::new();
+        let record = gyro2_record_v2(0, 0, 10);
+        write_fp_like_frame_with(&dir.frame(1), sigma_maker_note(&block_v2(&fsg2::encode(&record)), 400), true);
+        match read_frame(&dir.frame(1)).unwrap().0 {
+            FramePayload::Gyro2(payload) => assert_eq!(fsg2::parse(&payload).unwrap(), record),
+            FramePayload::Protobuf(_) => panic!("kind 2 expected"),
+        }
+    }
+
+    #[test]
+    fn the_block_starts_on_the_first_word_boundary_of_the_file() {
+        let dir = TestDir::new();
+        let record = gyro2_record_v2(0, 0, 10);
+        write_fp_like_frame_with(&dir.frame(1), sigma_maker_note(&block_v2(&fsg2::encode(&record)), 400), true);
+        let bytes = fs::read(dir.frame(1)).unwrap();
+        let note = find_bytes(&bytes, SIGMA_MAKER_NOTE_ID).unwrap();
+        let value = note + 40;
+        assert_ne!(value % 4, 0, "the test needs a value that is not word aligned");
+        assert_eq!(find_bytes(&bytes, b"FSG2").unwrap(), (value + 3) & !3);
+        assert!(matches!(read_frame(&dir.frame(1)).unwrap().0, FramePayload::Gyro2(_)));
+    }
+
+    #[test]
+    fn a_gyro2_tag_without_a_block_or_with_a_bad_one_is_reported() {
+        let dir = TestDir::new();
+        write_fp_like_frame_with(&dir.frame(1), sigma_maker_note(&[0; 16], 400), true);
+        assert!(read_frame(&dir.frame(1)).err().unwrap().contains("had none"));
+        let mut long = block_v2(&fsg2::encode(&gyro2_record_v2(0, 0, 10)));
+        long[8..12].copy_from_slice(&1000_u32.to_le_bytes());
+        write_fp_like_frame_with(&dir.frame(2), sigma_maker_note(&long, 400), true);
+        assert!(read_frame(&dir.frame(2)).err().unwrap().contains("exceeds"));
+        let mut v1 = block_v2(&fsg2::encode(&gyro2_record_v2(0, 0, 10)));
+        v1[4] = BLOCK_VERSION;
+        write_fp_like_frame_with(&dir.frame(3), sigma_maker_note(&v1, 400), true);
+        assert!(read_frame(&dir.frame(3)).err().unwrap().contains("version 1"));
     }
 
     /// Each frame's fitted lens lands in gyroflow-core's per-frame lens

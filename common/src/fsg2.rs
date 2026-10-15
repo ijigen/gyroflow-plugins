@@ -7,10 +7,11 @@
 //! are positions in that same sample stream. Frames are timed from the
 //! sensor's Vd events (see `vd_frame_positions`), not from the frame mark.
 //!
-//! Payload layout, all integers little-endian:
+//! Payload layout, all integers little-endian. Version 2 (the camera since
+//! 2026-10-15) differs from version 1 only at 24..38 and at the end:
 //!
 //! ```text
-//!   0 u8   fmt_version       1
+//!   0 u8   fmt_version       1 or 2
 //!   1 u8   orientation       0 = "xyz"
 //!   2 u16  flags             see FLAG_*
 //!   4 u32  clip_id           TickTimer at record start; equal across a take
@@ -18,9 +19,19 @@
 //!  12 u32  sample_period_ps  gyro sample period in picoseconds
 //!  16 f32  gscale            rad/s per gyro count
 //!  20 f32  ascale            g per accelerometer count
+//!     version 1:
 //!  24 u32  readout_ns        rolling-shutter readout of the running mode
 //!  28 u16  mode_id           sensor mode, for diagnostics only
 //!  30 u16  crop_x, crop_y, crop_w, crop_h   readout window, sensor pixels
+//!     version 2: the sensor mode as the camera's accessors give it
+//!  24 u16  mode_id           sensor mode, 0 = none running
+//!  26 u16  hmax              sensor clocks (72 MHz) per line
+//!  28 u16  read_w            columns read, before horizontal binning
+//!  30 u16  lines             lines read, before vertical binning
+//!  32 u16  bin_h, bin_v      binning (0 is read as 1)
+//!  36 u16  calib_focal       focal length the lens's correction data was
+//!                            measured at, tenths of a mm; 0 = none
+//!     both:
 //!  38 u16  frame_mark        sample position of the frame hook, from base_idx
 //!  40 u32  base_idx          global index of the first sample in this block
 //!  44 u16  n_samples
@@ -30,11 +41,15 @@
 //!                              type 1 level: 3 x i16 raw accelerometer counts
 //!                              type 3 Vd: u32 TickTimer us (diagnostics only)
 //!                              (type 2 focus is reserved; the camera does not write it)
-//!          lens table        only with FLAG_LENS_TABLE, LENS_TABLE_BYTES
+//!          lens table        version 1 only, with FLAG_LENS_TABLE, LENS_TABLE_BYTES
 //!
-//! The frame mark always equals n_samples (a block ends at its hook); the
-//! camera sets FLAG_DATA_LOST, FLAG_TRUNCATED, FLAG_FIRST_FRAME and
-//! FLAG_LENS_TABLE, never the others.
+//! Version 1 blocks end at their hook, so frame_mark equals n_samples. A
+//! version 2 block may end before it: when more samples are due than its tag
+//! holds (a take's first frame, a stall), it carries the oldest and the next
+//! blocks catch up. Blocks still tile the stream. The camera sets
+//! FLAG_DATA_LOST and FLAG_FIRST_FRAME, and in version 1 also FLAG_TRUNCATED
+//! and FLAG_LENS_TABLE, never the others. Version 2 has no lens table: each
+//! DNG's own WarpRectilinear opcode is the distortion for its focus.
 //! ```
 
 use gyroflow_core::telemetry_parser::gyroflow::gyroflow_proto;
@@ -42,6 +57,7 @@ use gyroflow_core::telemetry_parser::gyroflow::gyroflow_proto;
 use crate::lensfit;
 
 pub const FMT_VERSION: u8 = 1;
+pub const FMT_VERSION_2: u8 = 2;
 pub const HEADER_BYTES: usize = 48;
 
 pub const FLAG_DATA_LOST: u16 = 1 << 0;
@@ -98,8 +114,36 @@ pub struct LensTable {
     pub nodes: [[[f64; 4]; 3]; 5],
 }
 
+/// A version 2 block's sensor mode, as the camera read it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SensorMode {
+    pub hmax: u16,
+    pub read_w: u16,
+    pub lines: u16,
+    pub bin_h: u16,
+    pub bin_v: u16,
+}
+
+/// The IMX410's readout clock: hmax counts it.
+const SENSOR_CLOCK_HZ: f64 = 72.0e6;
+
+impl SensorMode {
+    /// Readout of the frame, in ns (Gyro1's arithmetic).
+    pub fn readout_ns(&self) -> u32 {
+        (self.hmax as f64 * self.lines as f64 * 1.0e9 / SENSOR_CLOCK_HZ).round() as u32
+    }
+
+    /// The sensor area read, centred: x, y, w, h in sensor pixels.
+    pub fn crop(&self) -> [u16; 4] {
+        let w = (self.read_w as u32 * self.bin_h.max(1) as u32).min(SENSOR_PIXEL_WIDTH);
+        let h = (self.lines as u32 * self.bin_v.max(1) as u32).min(SENSOR_PIXEL_HEIGHT);
+        [((SENSOR_PIXEL_WIDTH - w) / 2) as u16, ((SENSOR_PIXEL_HEIGHT - h) / 2) as u16, w as u16, h as u16]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
+    pub fmt_version: u8,
     pub orientation: u8,
     pub flags: u16,
     pub clip_id: u32,
@@ -107,9 +151,14 @@ pub struct Record {
     pub sample_period_ps: u32,
     pub gscale: f32,
     pub ascale: f32,
+    /// Version 1 carries these; version 2 derives them from `sensor_mode`.
     pub readout_ns: u32,
     pub mode_id: u16,
     pub crop: [u16; 4],
+    /// Version 2 only.
+    pub sensor_mode: Option<SensorMode>,
+    /// Version 2 only: the frame's calibrated focal length, tenths of a mm.
+    pub calib_focal_tenths_mm: Option<u32>,
     pub frame_mark: u16,
     pub base_idx: u32,
     pub samples: Vec<[i16; 3]>,
@@ -141,7 +190,7 @@ impl<'a> Cursor<'a> {
 pub fn parse(payload: &[u8]) -> Result<Record, String> {
     let mut c = Cursor { data: payload, at: 0 };
     let version = c.u8("header")?;
-    if version != FMT_VERSION {
+    if version != FMT_VERSION && version != FMT_VERSION_2 {
         return Err(format!("unsupported kind 2 format version {version}"));
     }
     let orientation = c.u8("header")?;
@@ -154,9 +203,22 @@ pub fn parse(payload: &[u8]) -> Result<Record, String> {
     let sample_period_ps = c.u32("header")?;
     let gscale = c.f32("header")?;
     let ascale = c.f32("header")?;
-    let readout_ns = c.u32("header")?;
-    let mode_id = c.u16("header")?;
-    let crop = [c.u16("header")?, c.u16("header")?, c.u16("header")?, c.u16("header")?];
+    let (readout_ns, mode_id, crop, sensor_mode, calib_focal_tenths_mm) = if version == FMT_VERSION {
+        let readout_ns = c.u32("header")?;
+        let mode_id = c.u16("header")?;
+        let crop = [c.u16("header")?, c.u16("header")?, c.u16("header")?, c.u16("header")?];
+        (readout_ns, mode_id, crop, None, None)
+    } else {
+        let mode_id = c.u16("header")?;
+        let mode = SensorMode {
+            hmax: c.u16("header")?, read_w: c.u16("header")?, lines: c.u16("header")?,
+            bin_h: c.u16("header")?, bin_v: c.u16("header")?,
+        };
+        let calib = c.u16("header")?;
+        // No mode running: no readout and no window, as version 1 wrote them.
+        let (readout_ns, crop) = if mode_id == 0 { (0, [0; 4]) } else { (mode.readout_ns(), mode.crop()) };
+        (readout_ns, mode_id, crop, Some(mode), (calib != 0).then_some(calib as u32))
+    };
     let frame_mark = c.u16("header")?;
     let base_idx = c.u32("header")?;
     let n_samples = c.u16("header")? as usize;
@@ -191,7 +253,7 @@ pub fn parse(payload: &[u8]) -> Result<Record, String> {
         }
         events.push(Event { pos, kind, value });
     }
-    let lens_table = if flags & FLAG_LENS_TABLE != 0 {
+    let lens_table = if version == FMT_VERSION && flags & FLAG_LENS_TABLE != 0 {
         let calib_focal_tenths_mm = c.u32("lens table")?;
         let mut axis = [0_u32; 5];
         for value in &mut axis { *value = c.u32("lens table")?; }
@@ -209,8 +271,8 @@ pub fn parse(payload: &[u8]) -> Result<Record, String> {
         return Err(format!("kind 2 payload has {} unexpected trailing bytes", payload.len() - c.at));
     }
     Ok(Record {
-        orientation, flags, clip_id, frame_seq, sample_period_ps, gscale, ascale, readout_ns,
-        mode_id, crop, frame_mark, base_idx, samples, events, lens_table,
+        fmt_version: version, orientation, flags, clip_id, frame_seq, sample_period_ps, gscale, ascale, readout_ns,
+        mode_id, crop, sensor_mode, calib_focal_tenths_mm, frame_mark, base_idx, samples, events, lens_table,
     })
 }
 
@@ -508,13 +570,16 @@ fn lens_data(table: Option<&LensTable>, zoom: Option<f64>, record: &Record, dng:
     }
     // In a zoomed take, a frame away from the starting focal length takes its
     // own: the mount's number and the camera's opcode written for that frame.
-    let table = table.filter(|_| zoom.is_none_or(|start| dng.focal_length_mm.is_some_and(|mm| (mm - start).abs() < SAME_FOCAL_MM)));
+    // The calibrated focal length is the one of the take's start (Gyro1 read it
+    // there), so the same rule holds it to the frames still at that focal length.
+    let unzoomed = zoom.is_none_or(|start| dng.focal_length_mm.is_some_and(|mm| (mm - start).abs() < SAME_FOCAL_MM));
+    let table = table.filter(|_| unzoomed);
     let (kr, focal_mm) = match table {
         Some(table) => (
             lensfit::interpolate(&table.axis, &table.nodes, distance_mm),
             lensfit::focal_mm(Some(table.calib_focal_tenths_mm), dng.focal_length_mm),
         ),
-        None => (dng.warp_rectilinear, lensfit::focal_mm(None, dng.focal_length_mm)),
+        None => (dng.warp_rectilinear, lensfit::focal_mm(record.calib_focal_tenths_mm.filter(|_| unzoomed), dng.focal_length_mm)),
     };
     let mut lens = gyroflow_proto::LensData {
         focal_length_mm: focal_mm.or(dng.focal_length_mm).map(|v| v as f32),
@@ -546,7 +611,7 @@ fn level_counts(event: &Event) -> [i16; 3] {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn encode(record: &Record) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_BYTES + record.samples.len() * 6);
-    out.push(FMT_VERSION);
+    out.push(record.fmt_version);
     out.push(record.orientation);
     out.extend_from_slice(&record.flags.to_le_bytes());
     out.extend_from_slice(&record.clip_id.to_le_bytes());
@@ -554,9 +619,16 @@ pub fn encode(record: &Record) -> Vec<u8> {
     out.extend_from_slice(&record.sample_period_ps.to_le_bytes());
     out.extend_from_slice(&record.gscale.to_le_bytes());
     out.extend_from_slice(&record.ascale.to_le_bytes());
-    out.extend_from_slice(&record.readout_ns.to_le_bytes());
-    out.extend_from_slice(&record.mode_id.to_le_bytes());
-    for v in record.crop { out.extend_from_slice(&v.to_le_bytes()); }
+    if record.fmt_version == FMT_VERSION {
+        out.extend_from_slice(&record.readout_ns.to_le_bytes());
+        out.extend_from_slice(&record.mode_id.to_le_bytes());
+        for v in record.crop { out.extend_from_slice(&v.to_le_bytes()); }
+    } else {
+        let mode = record.sensor_mode.expect("a version 2 record has a sensor mode");
+        out.extend_from_slice(&record.mode_id.to_le_bytes());
+        for v in [mode.hmax, mode.read_w, mode.lines, mode.bin_h, mode.bin_v] { out.extend_from_slice(&v.to_le_bytes()); }
+        out.extend_from_slice(&(record.calib_focal_tenths_mm.unwrap_or(0) as u16).to_le_bytes());
+    }
     out.extend_from_slice(&record.frame_mark.to_le_bytes());
     out.extend_from_slice(&record.base_idx.to_le_bytes());
     out.extend_from_slice(&(record.samples.len() as u16).to_le_bytes());
@@ -570,7 +642,7 @@ pub fn encode(record: &Record) -> Vec<u8> {
         out.push(event.value.len() as u8);
         out.extend_from_slice(&event.value);
     }
-    if let Some(table) = &record.lens_table {
+    if let Some(table) = record.lens_table.as_ref().filter(|_| record.fmt_version == FMT_VERSION) {
         out.extend_from_slice(&table.calib_focal_tenths_mm.to_le_bytes());
         for v in table.axis { out.extend_from_slice(&v.to_le_bytes()); }
         for node in &table.nodes {
@@ -592,6 +664,7 @@ mod tests {
 
     pub fn record(base_idx: u32, frame_seq: u32, samples: Vec<[i16; 3]>) -> Record {
         Record {
+            fmt_version: FMT_VERSION,
             orientation: 0,
             flags: 0,
             clip_id: 0x1234_5678,
@@ -602,11 +675,26 @@ mod tests {
             readout_ns: 21_325_000,
             mode_id: 123,
             crop: [64, 1840, 5872, 3304],
+            sensor_mode: None,
+            calib_focal_tenths_mm: None,
             frame_mark: 2,
             base_idx,
             samples,
             events: vec![],
             lens_table: None,
+        }
+    }
+
+    /// The same record as the camera writes it since version 2: mode 123,
+    /// 5872 x 3304 read 1:1 at 4.6 us a line.
+    pub fn record_v2(base_idx: u32, frame_seq: u32, samples: Vec<[i16; 3]>) -> Record {
+        let mode = SensorMode { hmax: 333, read_w: 5872, lines: 3304, bin_h: 1, bin_v: 1 };
+        Record {
+            fmt_version: FMT_VERSION_2,
+            readout_ns: mode.readout_ns(),
+            crop: mode.crop(),
+            sensor_mode: Some(mode),
+            ..record(base_idx, frame_seq, samples)
         }
     }
 
@@ -673,6 +761,46 @@ mod tests {
         assert_eq!(&bytes[38..40], &2_u16.to_le_bytes());
         assert_eq!(&bytes[40..44], &0xAABB_CCDD_u32.to_le_bytes());
         assert_eq!(bytes.len(), HEADER_BYTES);
+    }
+
+    #[test]
+    fn version_2_round_trip_and_offsets() {
+        let mut original = record_v2(0xAABB_CCDD, 7, vec![[1, -2, 3]]);
+        original.calib_focal_tenths_mm = Some(394);
+        original.events = vec![level(0, [10, -20, 1024])];
+        let bytes = encode(&original);
+        assert_eq!(bytes.len(), HEADER_BYTES + 6 + 10);
+        assert_eq!(bytes[0], 2);
+        assert_eq!(&bytes[24..38], &[123, 0, 77, 1, 0xF0, 0x16, 0xE8, 0x0C, 1, 0, 1, 0, 0x8A, 1]);
+        assert_eq!(&bytes[38..40], &2_u16.to_le_bytes());
+        assert_eq!(&bytes[40..44], &0xAABB_CCDD_u32.to_le_bytes());
+        let parsed = parse(&bytes).unwrap();
+        assert_eq!(parsed, original);
+        assert_eq!(parsed.crop, [64, 348, 5872, 3304]);
+        assert_eq!(parsed.readout_ns, 15_281_000);
+    }
+
+    #[test]
+    fn version_2_derives_the_window_like_gyro1() {
+        // Mode 106 (Gyro1's A001_040): 3000 x 2000 read at 2 x 2, hmax 380.
+        let mode = SensorMode { hmax: 380, read_w: 3000, lines: 2000, bin_h: 2, bin_v: 2 };
+        assert_eq!(mode.readout_ns(), 10_555_556);
+        assert_eq!(mode.crop(), [0, 0, 6000, 4000]);
+        // Binning 0 is 1; more than the sensor is the sensor.
+        let odd = SensorMode { hmax: 1, read_w: 7000, lines: 100, bin_h: 0, bin_v: 0 };
+        assert_eq!(odd.crop(), [0, 1950, 6000, 100]);
+        // No mode running: version 1 wrote zeros there, and so does the reader.
+        let mut none = record_v2(0, 0, vec![]);
+        none.mode_id = 0;
+        let parsed = parse(&encode(&none)).unwrap();
+        assert_eq!((parsed.readout_ns, parsed.crop), (0, [0; 4]));
+    }
+
+    #[test]
+    fn version_2_has_no_lens_table_even_with_the_flag() {
+        let mut flagged = record_v2(0, 0, vec![]);
+        flagged.flags = FLAG_LENS_TABLE;
+        assert_eq!(parse(&encode(&flagged)).unwrap().lens_table, None);
     }
 
     #[test]
@@ -886,6 +1014,47 @@ mod tests {
         let lens = lens_of(&plain[0]);
         assert!(lens.distortion.is_none() && lens.camera_intrinsic_matrix.is_empty());
         assert_eq!(lens.focal_length_mm, Some(28.0));
+    }
+
+    #[test]
+    fn version_2_uses_each_frames_opcode_and_calibrated_focal_length() {
+        let opcode = [1.000334, -0.01484, 0.00518, -0.009761];
+        let at = |mm: f64| DngInfo { frame_size: Some((1920, 1080)), focal_length_mm: Some(mm), warp_rectilinear: Some(opcode), ..dng() };
+        let mut frames = Vec::new();
+        for (n, mm) in [40.0, 40.0, 60.0].into_iter().enumerate() {
+            let mut r = record_v2(n as u32, n as u32, vec![[0, 0, 0]]);
+            r.calib_focal_tenths_mm = Some(394);
+            frames.push((r, at(mm)));
+        }
+        let messages = to_messages(&with_vd(frames)).unwrap();
+        let fx = |k: usize| lens_of(&messages[k]).camera_intrinsic_matrix[0] as f64;
+        // 39.4 mm, not the 40.0 the mount reports, over the 5872 columns read.
+        let want = 1920.0 * 39.4 / (35.9 * 5872.0 / 6000.0) * 1.000334;
+        assert!((fx(0) - want).abs() < 1e-2, "{} vs {want}", fx(0));
+        assert_eq!(lens_of(&messages[0]).focal_length_mm, Some(39.4));
+        assert!((fx(1) - want).abs() < 1e-2);
+        // Zoomed away from the take's start: the mount's number.
+        assert_eq!(lens_of(&messages[2]).focal_length_mm, Some(60.0));
+        let zoomed = 1920.0 * 60.0 / (35.9 * 5872.0 / 6000.0) * 1.000334;
+        assert!((fx(2) - zoomed).abs() < 1e-2);
+    }
+
+    #[test]
+    fn version_2_blocks_that_end_before_their_mark_still_tile_the_stream() {
+        // A take's first block carries the oldest 4 of its 6 samples; the
+        // next carries the other 2 and its own 3.
+        let mut first = record_v2(0, 0, vec![[1, 0, 0]; 4]);
+        first.frame_mark = 6;
+        let mut second = record_v2(4, 1, vec![[2, 0, 0]; 5]);
+        second.frame_mark = 5;
+        let frames = with_vd(vec![(first, dng()), (second, dng())]);
+        let messages = to_messages(&frames).unwrap();
+        let stamps: Vec<f64> = messages.iter().flat_map(|m| m.frame.as_ref().unwrap().imu.iter().map(|s| s.sample_timestamp_us.unwrap())).collect();
+        let period_us = PERIOD_PS as f64 / 1e6;
+        assert_eq!(stamps.len(), 9);
+        for (k, t) in stamps.iter().enumerate() {
+            assert!((t - k as f64 * period_us).abs() < 1e-6);
+        }
     }
 
     #[test]

@@ -4,22 +4,25 @@ This fork lets the DaVinci Resolve OpenFX plugin read **Gyroflow Protobuf teleme
 
 ## Prototype data contract
 
-- Every `.dng` file is a classic TIFF/DNG carrying one binary serialized `Main` message (protocol version 1, magic string `GyroflowProtobuf`) in one of two places:
-  - **MakerNote tail (primary).** A framed block inside the Exif `MakerNote` (tag `0x927C`). The SIGMA fp declares its MakerNote longer than its vendor data and leaves the rest zero-filled; the camera writes the block into that zero tail, so no IFD entry is added and anything that copies the MakerNote carries the block along. Observed tail sizes on fp 5.02 CinemaDNG: about 3.2–11 KB.
-  - **IFD0 tag 65000 (older prototype, still read).** TIFF type **BYTE** or **UNDEFINED**, value = the `Main` message. Takes precedence when present. No official DNG tag allocation is claimed.
+- Every `.dng` file is a classic TIFF/DNG carrying one telemetry block in one of three places, tried in this order:
+  - **IFD0 tag 65000 (older prototype, still read).** See below.
+  - **Gyro2's own SIGMA MakerNote tag `0x4653` (the SIGMA fp since 2026-10-15).** UNDEFINED, added by the camera at record start and sized for the take's frame rate. The block (version 2, below) starts at the first 4-byte boundary of the file inside the tag's value; the bytes after it are left from earlier frames. There is no CRC: the tag is the block's alone, and the camera clears the magic first and writes it last. Bytes 6..8 hold the writing sup's build number, for diagnostics only.
+  - **MakerNote tail (version 1, fp clips before 2026-10-15).** A framed block inside the Exif `MakerNote` (tag `0x927C`). The SIGMA fp declares its MakerNote longer than its vendor data and leaves the rest zero-filled; the camera writes the block into that zero tail, so no IFD entry is added and anything that copies the MakerNote carries the block along. Observed tail sizes on fp 5.02 CinemaDNG: about 3.2–11 KB.
+  - IFD0 tag 65000: TIFF type **BYTE** or **UNDEFINED**, value = the `Main` message. Takes precedence when present. No official DNG tag allocation is claimed.
 - MakerNote block layout, all integers little-endian regardless of the TIFF byte order:
 
   | Offset | Size | Field |
   |---|---|---|
   | 0 | 4 | magic `FSG2` (not `FPG2`, which another fp mod already uses in the same place) |
-  | 4 | 1 | version, `1` |
+  | 4 | 1 | version: `1` in the MakerNote tail, `2` in Gyro2's tag |
   | 5 | 1 | payload kind: `1` = serialized `Main`; `2` = SIGMA fp gyro record (raw sensor counts, sample-position timing; layout and conversion in `common/src/fsg2.rs`) |
-  | 6 | 2 | reserved, `0` |
+  | 6 | 2 | version 1: reserved, `0`; version 2: the writer's build |
   | 8 | 4 | payload length *n* |
   | 12 | *n* | payload |
-  | 12+*n* | 4 | IEEE CRC-32 of bytes 0 .. 12+*n* |
+  | 12+*n* | 4 | version 1 only: IEEE CRC-32 of bytes 0 .. 12+*n* |
 
-  Every occurrence of the magic is checked for length and CRC; exactly one valid block per frame is required.
+  In the MakerNote tail every occurrence of the magic is checked for length and CRC; exactly one valid block per frame is required.
+- Kind 2 payloads have a format version of their own (byte 0): `1` carries the readout time, the sensor window and, on a take's first frame, the lens's correction table; `2` carries the sensor mode raw (hmax, width, lines, binning; the reader works out readout and window) and each frame's calibrated focal length, and leaves the distortion to each DNG's own `WarpRectilinear` opcode. Both are read.
 - Kind 2 takes the frame size from `DefaultCropSize`, the frame rate from `FrameRate`, and exposure, ISO, aperture, focal length, focus distance and lens model from the frame's own EXIF. A take must use one payload kind throughout.
 - The first DNG in filename order contains both `Header` (camera and clip metadata) and `FrameMetadata`. Later DNGs contain `FrameMetadata`; if they repeat `Header`, it must match the first one.
 - Filenames end in numeric frame suffixes and form one gap-free sequence in a directory (for example, `shot_0001.dng`, `shot_0002.dng`). Protobuf `frame_number` values must be **1, 2, …, N** in that order, regardless of the filename's starting number. Each DNG must carry its own block or tag.
